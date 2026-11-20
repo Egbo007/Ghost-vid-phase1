@@ -19,6 +19,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 import generate_prompts as gp
+import try_cloudflare_image as cf
 from image_providers import get_provider, QuotaError, ProviderError
 
 logging.basicConfig(
@@ -97,6 +98,23 @@ def record(manifest, label, entry, provider_name, status, attempts, error=None,
     manifest.append(item)
 
 
+def append_batch_usage(ep_dir, width, height, status, reference_count):
+    """One usage_log.jsonl line per real request, same fields as the single-shot tool."""
+    out_dir = ep_dir.parent / "phase-b-tests"
+    try:
+        cf.append_usage_log(out_dir, width, height, status,
+                            reference_count=reference_count)
+    except Exception as e:
+        logger.warning(f"Could not write usage_log.jsonl: {type(e).__name__}")
+
+
+def is_real_request(provider_name, provider_obj):
+    """Only the Cloudflare provider spends quota; fake/mock providers do not."""
+    if provider_name.strip().lower() == "cloudflare":
+        return True
+    return getattr(provider_obj, "name", "").strip().lower() == "cloudflare"
+
+
 def today_usage_count(ep_dir):
     """Counts today's entries in the shared phase-b-tests usage_log.jsonl."""
     log_path = ep_dir.parent / "phase-b-tests" / "usage_log.jsonl"
@@ -156,6 +174,9 @@ def parse_args(argv=None):
     parser.add_argument("--force", action="store_true", help="Overwrite existing images")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--max-images", type=int, default=DEFAULT_MAX_IMAGES)
+    parser.add_argument("--images-per-scene", type=int, choices=(1, 2),
+                        default=gp.DEFAULT_IMAGES_PER_SCENE,
+                        help="Images per scene when prompts must be generated (default 2)")
     parser.add_argument("--width", type=int, default=720)
     parser.add_argument("--height", type=int, default=1280)
     return parser.parse_args(argv)
@@ -174,7 +195,7 @@ def main(argv=None, base_dir=None, generate_fn=None, provider=None):
     if not p_path.exists():
         logger.info("Prompts JSON missing; generating it from the script.")
         try:
-            build_prompts(args.episode)
+            build_prompts(args.episode, images_per_scene=args.images_per_scene)
         except Exception as e:
             logger.error(f"Could not generate prompts: {type(e).__name__}: {e}")
             return 1
@@ -228,6 +249,13 @@ def main(argv=None, base_dir=None, generate_fn=None, provider=None):
                     args.height or e.get("height", 1280),
                     e.get("reference_paths", []), out_path
                 )
+                if is_real_request(args.provider, provider_obj):
+                    append_batch_usage(
+                        ep_dir, args.width or e.get("width", 720),
+                        args.height or e.get("height", 1280),
+                        getattr(provider_obj, "last_status", None) or 200,
+                        len(e.get("reference_paths", []))
+                    )
                 pixels = probe_pixels(out_path)
                 expected = (args.width or e.get("width", 720),
                             args.height or e.get("height", 1280))
@@ -241,6 +269,12 @@ def main(argv=None, base_dir=None, generate_fn=None, provider=None):
                 logger.info(f"{label}: saved {out_path.name} ({pixels[0]}x{pixels[1]})")
                 break
             except QuotaError as qe:
+                if is_real_request(args.provider, provider_obj):
+                    append_batch_usage(
+                        ep_dir, args.width or e.get("width", 720),
+                        args.height or e.get("height", 1280), 429,
+                        len(e.get("reference_paths", []))
+                    )
                 record(manifest, label, e, args.provider, "quota", attempts,
                        error=str(qe))
                 save_manifest(m_path, manifest)

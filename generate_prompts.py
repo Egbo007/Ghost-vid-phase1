@@ -35,6 +35,7 @@ DEFAULT_WIDTH = 720
 DEFAULT_HEIGHT = 1280
 MAX_REFERENCES = 4
 REFERENCE_PHRASE = "same face and same hairstyle as the reference images"
+DEFAULT_IMAGES_PER_SCENE = 2
 
 # First explicit shot type wins. Ordered so "over-the-shoulder" is matched
 # before the bare "shoulder", etc.
@@ -105,6 +106,19 @@ def shot_from_visual(note):
     return None
 
 
+def fallback_shot(names, image_index):
+    """Shot when the Visual note names none.
+
+    No character -> Wide shot; two or more -> Medium shot; one character ->
+    Close-up for image a (index 0), Medium shot for image b (index 1+).
+    """
+    if not names:
+        return "Wide shot"
+    if len(names) >= 2:
+        return "Medium shot"
+    return "Close-up" if image_index == 0 else "Medium shot"
+
+
 def strip_not_prefixes(style_line):
     """
     Removes every sentence that starts with 'Not ' from the style line.
@@ -149,34 +163,67 @@ def character_names(scene_text, visual_note, cards_data):
     return present
 
 
-def character_text(cards_data, names):
-    """Verbatim card text + mandatory_always for each present character."""
+def load_overrides(ep_dir):
+    """Reads episode_NN_prompt_overrides.json, or {} when absent/invalid."""
+    path = ep_dir / f"episode_{ep_dir.name.split('-')[-1]}_prompt_overrides.json"
+    if not path.exists():
+        return {}
+    try:
+        data = load_json(path)
+        return data if isinstance(data, dict) else {}
+    except Exception as e:
+        logger.warning(f"Could not read prompt overrides {path.name}: {type(e).__name__}")
+        return {}
+
+
+def character_text(cards_data, names, overrides=None):
+    """Verbatim card text + mandatory_always for each present character.
+
+    A per-episode character_text override replaces the card text; the card's
+    mandatory_always line is still appended.
+    """
     cards = cards_data.get("character_cards", {})
+    overrides = overrides or {}
     parts = []
     for name in names:
         card = cards.get(name, {})
-        for field in cf.CARD_FIELDS:
-            value = card.get(field)
+        replacement = overrides.get(name)
+        if isinstance(replacement, str) and replacement.strip():
+            parts.append(replacement.strip())
+        else:
+            value = card.get("image_prompt_card")
             if isinstance(value, str) and value.strip():
                 parts.append(value.strip())
+        mandatory = card.get("mandatory_always")
+        if isinstance(mandatory, str) and mandatory.strip():
+            parts.append(mandatory.strip())
     return parts
 
 
-def find_references(names, repo_root=None):
-    """
-    Round-robin reference paths, capped at MAX_REFERENCES total.
+def find_references(names, repo_root=None, reference_folder=None):
+    """Reference paths in contiguous per-character blocks, capped at 4 total.
 
-    For each character, files in assets/characters/<lowercase name>/ matching
-    ref_*.jpg/.jpeg/.png, sorted by name. Missing folders are a warning, not
-    an error.
+    Files in assets/characters/<lowercase name>/[subfolder] matching
+    ref_*.jpg/.jpeg/.png, sorted by name. At most MAX_REFERENCES in total,
+    split evenly with the remainder going to the first character. Returns
+    (paths, per_character) where per_character maps name -> list of paths.
+    reference_folder optionally selects a subfolder per character; a missing
+    subfolder falls back to the base folder with a warning.
     """
     root = Path(repo_root) if repo_root else REPO_ROOT
-    per_character = []
+    reference_folder = reference_folder or {}
+    per_character = {}
     for name in names:
-        folder = root / "assets" / "characters" / name.lower()
+        base_folder = root / "assets" / "characters" / name.lower()
+        sub = reference_folder.get(name)
+        folder = base_folder / str(sub) if sub else base_folder
+        if sub and not folder.is_dir():
+            logger.warning(f"No reference subfolder {folder} for {name}; "
+                           f"falling back to {base_folder}.")
+            folder = base_folder
         if not folder.is_dir():
             logger.warning(f"No reference folder for {name}: {folder}. Continuing without it.")
-            per_character.append([])
+            per_character[name] = []
             continue
         files = sorted(
             p for p in folder.iterdir()
@@ -185,34 +232,57 @@ def find_references(names, repo_root=None):
         )
         if not files:
             logger.warning(f"No ref_* images in {folder}. Continuing without references.")
-        per_character.append(files)
+        per_character[name] = files
 
-    result = []
-    depth = 0
-    while len(result) < MAX_REFERENCES:
-        added = False
-        for files in per_character:
-            if depth < len(files):
-                result.append(files[depth])
-                added = True
-                if len(result) >= MAX_REFERENCES:
-                    break
-        if not added:
-            break
-        depth += 1
-    return result
+    # Even split, remainder to the first character, capped at MAX_REFERENCES.
+    n = len(names)
+    if n == 0:
+        return [], per_character
+    base_each = MAX_REFERENCES // n
+    remainder = MAX_REFERENCES % n
+    paths = []
+    for i, name in enumerate(names):
+        allowance = base_each + (1 if i < remainder else 0)
+        chosen = per_character[name][:allowance]
+        per_character[name] = chosen
+        paths.extend(chosen)
+    return paths, per_character
 
 
-def image_plan(scene_number):
-    """Returns [(image_label, file_name), ...] for one scene, per M4 contract."""
-    if scene_number == 1:
-        return [("1a", f"scene_{scene_number:02d}a.png"),
-                ("1b", f"scene_{scene_number:02d}b.png")]
-    return [(f"{scene_number}", f"scene_{scene_number:02d}.png")]
+def reference_sentence(per_character):
+    """Indexed mapping sentence using Cloudflare's zero-based input_image_N."""
+    parts = []
+    index = 0
+    for name, files in per_character.items():
+        if not files:
+            logger.warning(f"No reference files for {name}; no mapping sentence entry.")
+            continue
+        first = index
+        index += len(files)
+        last = index - 1
+        if first == last:
+            parts.append(f"{name.title()} looks like image {first}")
+        else:
+            parts.append(f"{name.title()} looks like images {first} to {last}")
+    if not parts:
+        return None
+    return "; ".join(parts) + "."
+
+
+def image_plan(scene_number, images_per_scene=DEFAULT_IMAGES_PER_SCENE):
+    """Returns [(image_label, file_name), ...] for one scene, per M4 contract.
+
+    assemble_video.find_scene_images() accepts scene_NN[a-z].png for any scene,
+    so 1 or 2 images per scene both work. With 2, labels are 1a/1b, 2a/2b, ...
+    """
+    if images_per_scene == 1:
+        return [(f"{scene_number}", f"scene_{scene_number:02d}.png")]
+    return [(f"{scene_number}a", f"scene_{scene_number:02d}a.png"),
+            (f"{scene_number}b", f"scene_{scene_number:02d}b.png")]
 
 
 def build_prompt(shot, character_parts, visual_note, mood_words, style_line,
-                 references):
+                 references, reference_sentence=None):
     """Assembles the prompt in the order required by the brief."""
     parts = [shot] if shot else []
     parts.extend(character_parts)
@@ -223,7 +293,7 @@ def build_prompt(shot, character_parts, visual_note, mood_words, style_line,
     if style_line:
         parts.append(style_line.strip())
     if references:
-        parts.append(REFERENCE_PHRASE)
+        parts.append(reference_sentence or REFERENCE_PHRASE)
 
     prompt = ""
     for part in parts:
@@ -254,7 +324,8 @@ def load_mood_words(mood, repo_root=None):
     return words.strip() if isinstance(words, str) else ""
 
 
-def generate_prompts(episode, output_dir=None, repo_root=None, verbose=False):
+def generate_prompts(episode, output_dir=None, repo_root=None, verbose=False,
+                     images_per_scene=DEFAULT_IMAGES_PER_SCENE):
     """Builds the prompts JSON for an episode. Returns (entries, dropped_sentences)."""
     root = Path(repo_root) if repo_root else REPO_ROOT
     base = Path(output_dir) if output_dir else (root / DEFAULT_OUTPUT_DIR)
@@ -266,6 +337,10 @@ def generate_prompts(episode, output_dir=None, repo_root=None, verbose=False):
     notes = load_visual_notes(script_path)
     cards_data = load_json(root / "character_cards.json")
     config_data = load_json(root / "series_config.json")
+    overrides = load_overrides(ep_dir)
+    char_overrides = overrides.get("character_text", {}) or {}
+    scene_overrides = overrides.get("scenes", {}) or {}
+    ref_folder = overrides.get("reference_folder", {}) or {}
     raw_style = cf.get_style_line(config_data)
     style_line, dropped = strip_not_prefixes(raw_style)
     if dropped:
@@ -277,16 +352,23 @@ def generate_prompts(episode, output_dir=None, repo_root=None, verbose=False):
         number = int(scene["scene_number"])
         visual_note = notes.get(number, get_visual_note(scene))
         names = character_names(scene.get("text", ""), visual_note, cards_data)
-        card_parts = character_text(cards_data, names)
-        refs = find_references(names, repo_root=root) if names else []
-        mood_words = load_mood_words(scene.get("mood", ""), repo_root=root)
+        card_parts = character_text(cards_data, names, overrides=char_overrides)
+        refs, per_character = (find_references(names, repo_root=root,
+                                               reference_folder=ref_folder)
+                               if names else ([], {}))
+        ref_sentence = reference_sentence(per_character) if refs else None
+        mood = scene.get("mood", "")
+        scene_ov = scene_overrides.get(str(number), {}) or {}
+        if "mood" in scene_ov:
+            mood = scene_ov["mood"]
+        mood_words = load_mood_words(mood, repo_root=root) if mood else ""
         named_shot = shot_from_visual(visual_note)
 
-        plan = image_plan(number)
+        plan = image_plan(number, images_per_scene=images_per_scene)
         for index, (label, file_name) in enumerate(plan):
-            shot = named_shot or FALLBACK_SHOTS[index % len(FALLBACK_SHOTS)]
+            shot = named_shot or scene_ov.get("shot") or fallback_shot(names, index)
             prompt = build_prompt(shot, card_parts, visual_note, mood_words,
-                                  style_line, refs)
+                                  style_line, refs, ref_sentence)
             entries.append({
                 "scene": number,
                 "image_label": label,
@@ -311,6 +393,9 @@ def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Build image prompts from an episode script")
     parser.add_argument("--episode", type=int, required=True)
     parser.add_argument("--scene", type=int, default=None, help="Only this scene number")
+    parser.add_argument("--images-per-scene", type=int, choices=(1, 2),
+                        default=DEFAULT_IMAGES_PER_SCENE,
+                        help="Images per scene (default 2; labels 1a,1b,2a,2b...)")
     parser.add_argument("--print", dest="print_prompts", action="store_true",
                         help="Print every prompt as text")
     return parser.parse_args(argv)
@@ -319,7 +404,8 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     try:
-        entries, dropped = generate_prompts(args.episode)
+        entries, dropped = generate_prompts(args.episode,
+                                            images_per_scene=args.images_per_scene)
     except Exception as e:
         logger.error(f"Could not build prompts: {type(e).__name__}: {e}")
         return 1

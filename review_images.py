@@ -38,6 +38,9 @@ THUMB_W = 270
 THUMB_H = 480
 GRID_COLS = 4
 
+# Hard failures block bare --approve. Soft flags are reported but do not block.
+HARD_FLAGS = {"missing", "decode_failed", "wrong_aspect", "no_pixels"}
+
 
 def probe_stream(path):
     """ffprobe width/height for an image. Returns (w, h) or None."""
@@ -213,16 +216,18 @@ def build_contact_sheet(entries, ep_dir, out_path):
         cmd += ["-f", "lavfi", "-i", f"color=c=black:s={THUMB_W}x{THUMB_H}:d=1"]
         filters.append(f"[{input_index}:v]null[t{i}]")
         padded.append(f"[t{i}]")
+    # xstack layout positions are PIXEL offsets, not column/row indices.
+    # Using "1_0" would place a tile 1 pixel from the left, overlapping all
+    # the others; use col*THUMB_W / row*THUMB_H so tiles sit edge to edge.
     layout = "|".join(
-        f"{col}_{row}" for row in range(rows) for col in range(cols)
+        f"{col * THUMB_W}_{row * THUMB_H}"
+        for row in range(rows) for col in range(cols)
     )
     # xstack input order is row-major; our padded list is already row-major.
     inputs = "".join(padded)
-    grid_w, grid_h = cols * THUMB_W, rows * THUMB_H
-    filters.append(f"{inputs}xstack=inputs={cols * rows}:layout={layout}[stacked]")
-    filters.append(
-        f"[stacked]scale={grid_w}:{grid_h}:flags=neighbor,setsar=1[grid]"
-    )
+    # The xstack output is already exactly cols*THUMB_W by rows*THUMB_H.
+    # No rescale: a neighbour scale here used to hide a 1 px overlap bug.
+    filters.append(f"{inputs}xstack=inputs={cols * rows}:layout={layout}[grid]")
     cmd += ["-filter_complex", ";".join(filters), "-map", "[grid]",
             "-frames:v", "1", "-q:v", "3", str(out_path)]
     try:
@@ -235,6 +240,16 @@ def build_contact_sheet(entries, ep_dir, out_path):
     except Exception as e:
         logger.warning(f"Contact sheet failed: {type(e).__name__}")
     return None
+
+
+def has_hard_failure(entry):
+    """True when an image has at least one hard-failure flag."""
+    return any(f in HARD_FLAGS for f in entry.get("flags", []))
+
+
+def hard_flags(entry):
+    """The hard-failure flags present on an image, for skip messages."""
+    return [f for f in entry.get("flags", []) if f in HARD_FLAGS]
 
 
 def print_table(entries, sheet_path):
@@ -319,7 +334,19 @@ def main(argv=None, base_dir=None):
         targets = set(args.approve) if args.approve else None
         now = datetime.now().isoformat(timespec="seconds")
         for e in review:
-            if targets is None or e["label"] in targets:
+            if targets is not None:
+                # Explicit labels: approve exactly those named.
+                if e["label"] not in targets:
+                    continue
+                e["approved"] = True
+                e["approved_at"] = now
+            else:
+                # Bare --approve: only images with no hard failure.
+                blockers = hard_flags(e)
+                if blockers:
+                    print(f"SKIP {e['label']} ({e['file']}): hard failure "
+                          + ", ".join(blockers))
+                    continue
                 e["approved"] = True
                 e["approved_at"] = now
 

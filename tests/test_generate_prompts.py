@@ -111,11 +111,15 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(gp.character_names("Nobody here.", "", CARDS), [])
 
     def test_image_plan_contract(self):
+        # Default 2 images per scene for every scene (M4 accepts scene_NNa/b).
         self.assertEqual(gp.image_plan(1),
                          [("1a", "scene_01a.png"), ("1b", "scene_01b.png")])
-        self.assertEqual(gp.image_plan(3), [("3", "scene_03.png")])
+        self.assertEqual(gp.image_plan(3),
+                         [("3a", "scene_03a.png"), ("3b", "scene_03b.png")])
+        self.assertEqual(gp.image_plan(3, images_per_scene=1),
+                         [("3", "scene_03.png")])
 
-    def test_references_round_robin_and_cap(self):
+    def test_references_blocked_per_character_and_cap(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("ada", "zion"):
@@ -123,17 +127,40 @@ class TestHelpers(unittest.TestCase):
                 folder.mkdir(parents=True)
                 for i in range(3):
                     (folder / f"ref_{i}.jpg").write_bytes(b"x")
-            refs = gp.find_references(["ADA", "ZION"], repo_root=root)
+            refs, per_char = gp.find_references(["ADA", "ZION"], repo_root=root)
         self.assertEqual(len(refs), 4)
+        # Contiguous blocks: 2 Ada, then 2 Zion (not interleaved).
         self.assertEqual([p.parent.name for p in refs],
-                         ["ada", "zion", "ada", "zion"])
+                         ["ada", "ada", "zion", "zion"])
+        self.assertEqual(len(per_char["ADA"]), 2)
+        self.assertEqual(len(per_char["ZION"]), 2)
+
+    def test_reference_sentence_indices(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name, count in (("ada", 2), ("zion", 2)):
+                folder = root / "assets" / "characters" / name
+                folder.mkdir(parents=True)
+                for i in range(count):
+                    (folder / f"ref_{i}.jpg").write_bytes(b"x")
+            refs, per_char = gp.find_references(["ADA", "ZION"], repo_root=root)
+        sentence = gp.reference_sentence(per_char)
+        self.assertEqual(sentence,
+                         "Ada looks like images 0 to 1; Zion looks like images 2 to 3.")
 
     def test_missing_reference_folder_warns(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertLogs("generate_prompts", level="WARNING") as logs:
-                refs = gp.find_references(["ADA"], repo_root=tmp)
+                refs, per_char = gp.find_references(["ADA"], repo_root=tmp)
         self.assertEqual(refs, [])
+        self.assertEqual(per_char, {"ADA": []})
         self.assertIn("No reference folder", "\n".join(logs.output))
+
+    def test_fallback_shot_rules(self):
+        self.assertEqual(gp.fallback_shot([], 0), "Wide shot")
+        self.assertEqual(gp.fallback_shot(["ADA", "ZION"], 0), "Medium shot")
+        self.assertEqual(gp.fallback_shot(["ADA"], 0), "Close-up")
+        self.assertEqual(gp.fallback_shot(["ADA"], 1), "Medium shot")
 
     def test_prompt_order(self):
         prompt = gp.build_prompt(
@@ -156,10 +183,11 @@ class TestGenerate(unittest.TestCase):
                 refs={"ada": ["ref_1.jpg", "ref_2.jpg"]}
             )
             entries, dropped = gp.generate_prompts(1, output_dir=base, repo_root=root)
-        # Scene 1 has two images (a/b), scene 2 has one: 3 entries from 2 scenes.
-        self.assertEqual(len(entries), 3)
+        # Default 2 images per scene: 2 scenes x 2 = 4 entries.
+        self.assertEqual(len(entries), 4)
         self.assertEqual([e["file_name"] for e in entries],
-                         ["scene_01a.png", "scene_01b.png", "scene_02.png"])
+                         ["scene_01a.png", "scene_01b.png",
+                          "scene_02a.png", "scene_02b.png"])
         self.assertEqual(len(dropped), 2)
         first = entries[0]
         self.assertEqual(first["image_label"], "1a")
@@ -188,7 +216,49 @@ class TestGenerate(unittest.TestCase):
             root, base, script_path = make_episode(tmp, script)
             entries, _ = gp.generate_prompts(1, output_dir=base, repo_root=root)
         self.assertTrue(entries[0]["prompt"].startswith("Close-up"))
-        self.assertTrue(entries[1]["prompt"].startswith("Wide"))
+        self.assertTrue(entries[1]["prompt"].startswith("Medium shot"))
+
+    def test_no_character_uses_wide_shot(self):
+        script = ("TITLE: test\n[SCENE 1 - MOOD: wilderness]\n"
+                  "(Visual: An empty road.)\nNothing moved.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root, base, script_path = make_episode(tmp, script)
+            entries, _ = gp.generate_prompts(1, output_dir=base, repo_root=root)
+        self.assertTrue(entries[0]["prompt"].startswith("Wide shot"))
+
+    def test_overrides(self):
+        script = ("TITLE: test\n[SCENE 1 - MOOD: romance_tension]\n"
+                  "(Visual: Ada in a room.)\nAda waited.\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            root, base, script_path = make_episode(
+                tmp, script, refs={"ada": ["ref_1.jpg"]})
+            ov = {
+                "character_text": {"ADA": "CUSTOM ADA TEXT."},
+                "scenes": {"1": {"mood": "", "shot": "Wide shot"}},
+                "reference_folder": {"ADA": "phase1"},
+            }
+            (base / "episode-01" / "episode_01_prompt_overrides.json").write_text(
+                json.dumps(ov), encoding="utf-8")
+            entries, _ = gp.generate_prompts(1, output_dir=base, repo_root=root)
+        first = entries[0]
+        self.assertTrue(first["prompt"].startswith("Wide shot"))
+        self.assertIn("CUSTOM ADA TEXT.", first["prompt"])
+        self.assertIn("MANDATORY ADA SCAR.", first["prompt"])
+        # mood "" removes mood words entirely.
+        self.assertNotIn("Cinematic lighting", first["prompt"])
+
+    def test_reference_folder_fallback_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "assets" / "characters" / "ada"
+            folder.mkdir(parents=True)
+            (folder / "ref_1.jpg").write_bytes(b"x")
+            with self.assertLogs("generate_prompts", level="WARNING") as logs:
+                refs, _ = gp.find_references(
+                    ["ADA"], repo_root=root,
+                    reference_folder={"ADA": "missing_subfolder"})
+        self.assertEqual(len(refs), 1)
+        self.assertIn("falling back", "\n".join(logs.output))
 
     def test_print_flag(self):
         with tempfile.TemporaryDirectory() as tmp:

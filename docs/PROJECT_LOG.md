@@ -29,6 +29,7 @@ Baseline is tagged `baseline-v0`. S0 work is on `stage0-hygiene`; S1a work is on
 | 008 | Phase B: script-driven prompts + batch generation | B | Coded and tested; awaiting the user's real run | Rewrites `generate_prompts.py` to use M2's parser; adds `image_providers.py` (Cloudflare/Gemini stub) and `generate_images.py` (resume, manifest, quota stop, retries, ffprobe check). Drops the two `Not ` sentences from the style line. |
 | 009 | Phase B: automatic image checks + approval | B | Coded and tested; awaiting the user's real run | Adds `review_images.py` (ffprobe/ffmpeg checks, sha256 duplicates, 4-column contact sheet, approve/regenerate) and the `images` stage in `check_episode.py`. Blank check needs extreme luma AND tiny range. |
 | 010 | Phase B: fake provider + runbook + README | B | Coded and tested; offline chain run on episode 99 | Adds `FakeProvider` (offline ffmpeg JPEG, no credentials), `docs/RUNBOOK.md`, rewrites `README.md`, refreshes `.env.example` comments. Nothing marked verified. |
+| 011 | Lead-review fixes: contact sheet, approve, pixel range, prompt quality | B | Coded and tested; awaiting the user's real run | Contact sheet uses pixel offsets; bare `--approve` skips hard failures; `.env.example` ASCII/no BOM; batch writes `usage_log.jsonl`; JPEG responses converted to real PNG; 2 images per scene by default; shot rotation, per-episode overrides and indexed reference mapping. |
 
 ---
 

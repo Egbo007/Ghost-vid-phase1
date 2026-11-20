@@ -33,7 +33,14 @@ class TestFakeProvider(unittest.TestCase):
             info, rc = probe(out)
         self.assertEqual(rc, 0)
         self.assertIn("720,1280", info)
-        self.assertIn("mjpeg", info)
+        # A JPEG response under a .png name is converted to a real PNG.
+        self.assertIn("png", info)
+
+    def test_converts_jpeg_to_real_png(self):
+        with tempfile.TemporaryDirectory() as t:
+            out = Path(t) / "scene_01a.png"
+            ip.FakeProvider().generate("x", 720, 1280, [], out)
+            self.assertEqual(out.read_bytes()[:8], b"\x89PNG\r\n\x1a\n")
 
     def test_colours_change_between_calls(self):
         with tempfile.TemporaryDirectory() as t:

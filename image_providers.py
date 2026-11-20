@@ -18,6 +18,34 @@ import try_cloudflare_image as cf
 logger = logging.getLogger("image_providers")
 
 
+def ensure_png(path):
+    """Convert a JPEG saved under a .png name into a real PNG, in place.
+
+    assemble_video.py expects .png scene files. The model (and FakeProvider)
+    may return JPEG bytes; writing those under a .png name works only because
+    ffmpeg sniffs content. Convert from the decoded frame to rgb24 PNG so the
+    file name and the bytes agree. Returns True when a conversion happened.
+    """
+    path = Path(path)
+    if path.suffix.lower() != ".png" or not path.exists():
+        return False
+    with open(path, "rb") as f:
+        magic = f.read(3)
+    if magic != b"\xff\xd8\xff":
+        return False
+    tmp = path.with_name(path.name + ".converted.png")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path),
+           "-c:v", "png", "-pix_fmt", "rgb24", "-f", "image2", str(tmp)]
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True)
+    if res.returncode != 0 or not tmp.exists():
+        raise ProviderError("Could not convert JPEG response to PNG: "
+                            + "\n".join((res.stderr or "").strip().splitlines()[-4:]))
+    tmp.replace(path)
+    logger.info(f"Converted JPEG bytes to real PNG: {path.name}")
+    return True
+
+
 class QuotaError(Exception):
     """Raised when the provider reports HTTP 429 or an explicit quota error."""
 
@@ -45,6 +73,7 @@ class CloudflareProvider(BaseProvider):
 
     def __init__(self, repo_root=None):
         self.repo_root = Path(repo_root) if repo_root else cf.REPO_ROOT
+        self.last_status = None
 
     def generate(self, prompt, width, height, reference_paths, out_path):
         account_id, token, missing = cf.read_credentials()
@@ -66,6 +95,7 @@ class CloudflareProvider(BaseProvider):
         status, payload, attempts = cf.request_with_retries(
             endpoint, token, prompt, width, height, references=prepared
         )
+        self.last_status = status
 
         if status == 429:
             raise QuotaError(
@@ -86,10 +116,10 @@ class CloudflareProvider(BaseProvider):
             raise ProviderError("Response bytes are neither PNG nor JPEG.")
 
         out_dir.mkdir(parents=True, exist_ok=True)
-        # Keep the exact name assemble_video.py expects; the bytes decide the
-        # real extension, so a JPEG response is written as .jpg even if the
-        # contract path ended in .png. Callers check the manifest file path.
+        # Keep the exact name assemble_video.py expects. If the model returned
+        # JPEG bytes under a .png name, convert to a real PNG in place.
         out_path.write_bytes(image_bytes)
+        ensure_png(out_path)
         logger.info(f"Saved {out_path.name} ({len(image_bytes)} bytes, {attempts} attempt(s))")
         return out_path
 
@@ -125,6 +155,7 @@ class FakeProvider(BaseProvider):
         if res.returncode != 0 or not out_path.exists():
             raise ProviderError("ffmpeg failed to make a test image: "
                                 + "\n".join((res.stderr or "").strip().splitlines()[-4:]))
+        ensure_png(out_path)
         logger.info(f"FakeProvider: wrote {out_path.name} ({width}x{height}, {colour})")
         return out_path
 

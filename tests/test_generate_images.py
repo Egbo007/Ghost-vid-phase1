@@ -251,6 +251,27 @@ class TestGenerateImages(unittest.TestCase):
                     gi.main(["--episode", "1"], base_dir=base, provider=FakeProvider())
         self.assertIn("61 requests today", "\n".join(logs.output))
 
+    def test_usage_log_lines_for_cloudflare_requests(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, base, ep = make_episode(tmp)
+            log_dir = base / "phase-b-tests"
+            log_dir.mkdir()
+
+            class CFProvider(FakeProvider):
+                name = "cloudflare"
+                last_status = 200
+
+            with mock.patch.object(gi, "probe_pixels", return_value=(720, 1280)):
+                gi.main(["--episode", "1"], base_dir=base, provider=CFProvider())
+            lines = (log_dir / "usage_log.jsonl").read_text(encoding="utf-8").strip().splitlines()
+        self.assertEqual(len(lines), 3)
+        for line in lines:
+            entry = json.loads(line)
+            for key in ("timestamp", "model", "width", "height",
+                        "http_status", "reference_count"):
+                self.assertIn(key, entry)
+            self.assertEqual(entry["http_status"], 200)
+
     def test_no_credentials_in_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             root, base, ep = make_episode(tmp)

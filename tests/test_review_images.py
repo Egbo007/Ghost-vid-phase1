@@ -144,16 +144,78 @@ class TestReviewFlow(unittest.TestCase):
                 (ep / "episode_01_image_review.json").read_text(encoding="utf-8"))
         self.assertEqual([e["approved"] for e in review], [True, False, True])
 
-    def test_contact_sheet_created(self):
+    def test_approve_bare_skips_hard_failures(self):
         with tempfile.TemporaryDirectory() as tmp:
-            root, base, ep = make_episode(tmp)
-            for i in range(1, 4):
+            root, base, ep = make_episode(tmp, count=3)
+            for i in (1, 2, 3):
                 make_image(ep / f"scene_{i:02d}.png", "180x320", "0x204060")
+            # Scene 2 is missing -> hard failure; scene 3 is black -> soft flag.
+            (ep / "scene_02.png").unlink()
+            make_image(ep / "scene_03.png", "180x320", "black")
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                ri.main(["--episode", "1", "--approve"], base_dir=base)
+            review = json.loads(
+                (ep / "episode_01_image_review.json").read_text(encoding="utf-8"))
+        self.assertEqual([e["approved"] for e in review], [True, False, True])
+        self.assertIn("SKIP 2", buf.getvalue())
+        self.assertIn("missing", buf.getvalue())
+
+    def test_approve_bare_allows_soft_flags(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root, base, ep = make_episode(tmp, count=2)
+            make_image(ep / "scene_01.png", "180x320", "black")  # blank_or_flat
+            make_image(ep / "scene_02.png", "180x320", "0x204060")
+            ri.main(["--episode", "1", "--approve"], base_dir=base)
+            review = json.loads(
+                (ep / "episode_01_image_review.json").read_text(encoding="utf-8"))
+        self.assertTrue(all(e["approved"] for e in review))
+
+    def test_contact_sheet_grid_positions_by_pixel(self):
+        """7 distinctly coloured tiles land in the right cells; padding is black."""
+        # (name, expected RGB at centre)
+        colours = [("red", (255, 0, 0)), ("green", (0, 255, 0)),
+                   ("blue", (0, 0, 255)), ("yellow", (255, 255, 0)),
+                   ("cyan", (0, 255, 255)), ("magenta", (255, 0, 255)),
+                   ("white", (255, 255, 255))]
+        ffmpeg_colours = ["0xFF0000", "0x00FF00", "0x0000FF", "0xFFFF00",
+                          "0x00FFFF", "0xFF00FF", "0xFFFFFF"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root, base, ep = make_episode(tmp, count=7)
+            for i, colour in enumerate(ffmpeg_colours, 1):
+                make_image(ep / f"scene_{i:02d}.png", "180x320", colour)
             ri.main(["--episode", "1"], base_dir=base)
             sheet = ep / "episode_01_contact_sheet.jpg"
-            self.assertTrue(sheet.exists())
-            size = ri.probe_stream(sheet)
-        self.assertEqual(size, (ri.GRID_COLS * ri.THUMB_W, ri.THUMB_H))
+            self.assertEqual(ri.probe_stream(sheet),
+                             (ri.GRID_COLS * ri.THUMB_W, 2 * ri.THUMB_H))
+
+            def sample(x, y):
+                r = subprocess.run(
+                    ["ffmpeg", "-v", "error", "-i", str(sheet),
+                     "-vf", f"format=rgb24,crop=w=1:h=1:x={x}:y={y}",
+                     "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                return tuple(r.stdout[:3])
+
+            sampled = []
+            for i, (name, expected) in enumerate(colours):
+                row, col = divmod(i, ri.GRID_COLS)
+                x = col * ri.THUMB_W + ri.THUMB_W // 2
+                y = row * ri.THUMB_H + ri.THUMB_H // 2
+                sampled.append((name, expected, (x, y), sample(x, y)))
+            px = 3 * ri.THUMB_W + ri.THUMB_W // 2
+            py = ri.THUMB_H + ri.THUMB_H // 2
+            pad_rgb = sample(px, py)
+        print("\nA1 sampled tile centres:")
+        for name, expected, xy, rgb in sampled:
+            print(f"  {name:<7} expected {expected} at {xy} -> RGB {rgb}")
+        print(f"  padded cell at ({px},{py}) -> RGB {pad_rgb}")
+        for name, expected, xy, rgb in sampled:
+            self.assertEqual(len(rgb), 3, f"no pixel sampled for {name}")
+            for got, want in zip(rgb, expected):
+                self.assertLess(abs(got - want), 25,
+                                f"{name}: expected {expected}, got {rgb} at {xy}")
+        self.assertLess(max(pad_rgb), 20, f"padded cell not black: {pad_rgb}")
 
 
 if __name__ == "__main__":
