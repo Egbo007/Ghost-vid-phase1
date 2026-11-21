@@ -234,18 +234,30 @@ def find_references(names, repo_root=None, reference_folder=None):
             logger.warning(f"No ref_* images in {folder}. Continuing without references.")
         per_character[name] = files
 
-    # Even split, remainder to the first character, capped at MAX_REFERENCES.
-    n = len(names)
+    # Allocate the 4 slots only among characters that actually have files.
+    # A character with no references must not consume half the budget.
+    for name in names:
+        if not per_character.get(name):
+            logger.warning(f"No reference files for {name}; it gets no reference slot.")
+    eligible = [name for name in names if per_character.get(name)]
+    n = len(eligible)
     if n == 0:
+        # Clear any partial lists so no mapping sentence can be produced.
+        for name in per_character:
+            per_character[name] = []
         return [], per_character
     base_each = MAX_REFERENCES // n
     remainder = MAX_REFERENCES % n
     paths = []
-    for i, name in enumerate(names):
+    for i, name in enumerate(eligible):
         allowance = base_each + (1 if i < remainder else 0)
         chosen = per_character[name][:allowance]
         per_character[name] = chosen
         paths.extend(chosen)
+        # Characters without files keep an empty list (no mapping entry).
+    for name in per_character:
+        if name not in eligible:
+            per_character[name] = []
     return paths, per_character
 
 
@@ -389,6 +401,86 @@ def generate_prompts(episode, output_dir=None, repo_root=None, verbose=False,
     return entries, dropped
 
 
+MAX_PROMPT_LENGTH = 1800
+SHOT_START_RE = re.compile(
+    r"^(close[- ]?up|wide|medium|over[- ]the[- ]shoulder|low[- ]angle|"
+    r"high[- ]angle|two[- ]shot|profile|establishing|long shot|extreme close)",
+    re.IGNORECASE,
+)
+MAPPING_INDEX_RE = re.compile(r"\bimage[s]?\s+(\d+)(?:\s+to\s+(\d+))?", re.IGNORECASE)
+
+
+def lint_prompts(entries):
+    """Checks every prompt against the quality rules.
+
+    Returns (results, all_pass) where results is a list of
+    (label, rule, passed, detail). Rules are checked per prompt.
+    """
+    rules = [
+        "starts_with_shot",
+        "no_not_sentence",
+        "no_brackets",
+        "no_duplicate_sentence",
+        "length_le_1800",
+        "zero_refs_no_mapping",
+        "mapping_indices_valid",
+        "ada_has_scar",
+    ]
+    results = []
+    for e in entries:
+        label = f"{e['scene']}/{e['image_label']}"
+        prompt = e.get("prompt", "")
+        refs = len(e.get("reference_paths", []))
+
+        # 1. starts with a shot type
+        ok = bool(SHOT_START_RE.match(prompt.strip()))
+        results.append((label, rules[0], ok, prompt[:40]))
+
+        # 2. no sentence starts with "Not "
+        sentences = re.split(r"(?<=[.!?])\s+", prompt)
+        bad = [s for s in sentences if s.strip().lower().startswith("not ")]
+        results.append((label, rules[1], not bad, " | ".join(bad[:2])))
+
+        # 3. no square brackets
+        ok = "[" not in prompt and "]" not in prompt
+        results.append((label, rules[2], ok, "brackets found" if not ok else ""))
+
+        # 4. no duplicated sentence within one prompt
+        cleaned = [s.strip().lower() for s in sentences if s.strip()]
+        dupes = sorted({s for s in cleaned if cleaned.count(s) > 1})
+        results.append((label, rules[3], not dupes, " | ".join(dupes[:2])))
+
+        # 5. length <= 1800
+        results.append((label, rules[4], len(prompt) <= MAX_PROMPT_LENGTH,
+                        f"{len(prompt)} chars"))
+
+        # 6. zero refs -> no mapping sentence and no word "reference"
+        has_mapping = bool(MAPPING_INDEX_RE.search(prompt))
+        mentions_ref = "reference" in prompt.lower()
+        ok = not (refs == 0 and (has_mapping or mentions_ref))
+        detail = "" if ok else f"refs=0 mapping={has_mapping} word={mentions_ref}"
+        results.append((label, rules[5], ok, detail))
+
+        # 7. every mapping index < number of references
+        indices = []
+        for m in MAPPING_INDEX_RE.finditer(prompt):
+            indices.append(int(m.group(1)))
+            if m.group(2):
+                indices.append(int(m.group(2)))
+        bad_idx = [i for i in indices if i >= refs]
+        results.append((label, rules[6], not bad_idx,
+                        f"refs={refs} indices={sorted(set(indices))}"))
+
+        # 8. prompt containing Ada's text also contains the scar sentence
+        ada_text = "young nigerian woman" in prompt.lower()
+        scar = "MANDATORY IN EVERY IMAGE: small scar above left eyebrow."
+        ok = not ada_text or scar in prompt
+        results.append((label, rules[7], ok, "Ada" if ada_text else ""))
+
+    all_pass = all(passed for _, _, passed, _ in results)
+    return results, all_pass
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Build image prompts from an episode script")
     parser.add_argument("--episode", type=int, required=True)
@@ -396,6 +488,8 @@ def parse_args(argv=None):
     parser.add_argument("--images-per-scene", type=int, choices=(1, 2),
                         default=DEFAULT_IMAGES_PER_SCENE,
                         help="Images per scene (default 2; labels 1a,1b,2a,2b...)")
+    parser.add_argument("--lint", action="store_true",
+                        help="Check prompt quality rules; print PASS/FAIL, exit 1 on any FAIL")
     parser.add_argument("--print", dest="print_prompts", action="store_true",
                         help="Print every prompt as text")
     return parser.parse_args(argv)
@@ -412,6 +506,17 @@ def main(argv=None):
 
     if args.scene is not None:
         entries = [e for e in entries if e["scene"] == args.scene]
+
+    if args.lint:
+        results, all_pass = lint_prompts(entries)
+        for label, rule, passed, detail in results:
+            status = "PASS" if passed else "FAIL"
+            suffix = f"  [{detail}]" if detail and not passed else ""
+            print(f"{status}  {label:<6} {rule}{suffix}")
+        total = len(results)
+        fails = sum(1 for _, _, p, _ in results if not p)
+        print(f"\nLint: {total - fails}/{total} checks pass, {fails} FAIL.")
+        return 0 if all_pass else 1
 
     if args.print_prompts:
         for e in entries:

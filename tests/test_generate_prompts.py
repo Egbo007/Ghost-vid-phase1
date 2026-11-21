@@ -148,6 +148,49 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(sentence,
                          "Ada looks like images 0 to 1; Zion looks like images 2 to 3.")
 
+    def test_ada_plus_zion_zion_has_none_ada_gets_four(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            folder = root / "assets" / "characters" / "ada"
+            folder.mkdir(parents=True)
+            for i in range(4):
+                (folder / f"ref_{i}.jpg").write_bytes(b"x")
+            # zion folder exists but has no ref_* files
+            (root / "assets" / "characters" / "zion").mkdir(parents=True)
+            refs, per_char = gp.find_references(["ADA", "ZION"], repo_root=root)
+        self.assertEqual(len(refs), 4)
+        self.assertEqual([p.parent.name for p in refs], ["ada"] * 4)
+        self.assertEqual(len(per_char["ADA"]), 4)
+        self.assertEqual(per_char["ZION"], [])
+        sentence = gp.reference_sentence(per_char)
+        self.assertEqual(sentence, "Ada looks like images 0 to 3.")
+        self.assertNotIn("Zion", sentence)
+
+    def test_both_have_files_split_two_and_two(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("ada", "zion"):
+                folder = root / "assets" / "characters" / name
+                folder.mkdir(parents=True)
+                for i in range(3):
+                    (folder / f"ref_{i}.jpg").write_bytes(b"x")
+            refs, per_char = gp.find_references(["ADA", "ZION"], repo_root=root)
+        self.assertEqual(len(refs), 4)
+        self.assertEqual(len(per_char["ADA"]), 2)
+        self.assertEqual(len(per_char["ZION"]), 2)
+        self.assertEqual(gp.reference_sentence(per_char),
+                         "Ada looks like images 0 to 1; Zion looks like images 2 to 3.")
+
+    def test_neither_has_files_no_refs_no_sentence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("ada", "zion"):
+                (root / "assets" / "characters" / name).mkdir(parents=True)
+            refs, per_char = gp.find_references(["ADA", "ZION"], repo_root=root)
+        self.assertEqual(refs, [])
+        self.assertEqual(per_char, {"ADA": [], "ZION": []})
+        self.assertIsNone(gp.reference_sentence(per_char))
+
     def test_missing_reference_folder_warns(self):
         with tempfile.TemporaryDirectory() as tmp:
             with self.assertLogs("generate_prompts", level="WARNING") as logs:
@@ -269,6 +312,52 @@ class TestGenerate(unittest.TestCase):
                 with redirect_stdout(buf):
                     code = gp.main(["--episode", "1", "--print"])
         self.assertEqual(code, 0)
+
+
+class TestLint(unittest.TestCase):
+    def _entry(self, prompt, refs=1, characters=None):
+        return {"scene": 1, "image_label": "1a", "prompt": prompt,
+                "reference_paths": ["r" ] * refs, "characters": characters or []}
+
+    def test_clean_prompt_passes(self):
+        prompt = ("Close-up. Young Nigerian woman, deep brown skin. "
+                  "A market scene. MANDATORY IN EVERY IMAGE: small scar above left eyebrow. "
+                  "Ada looks like images 0 to 0.")
+        results, ok = gp.lint_prompts([self._entry(prompt, refs=1)])
+        self.assertTrue(ok, [r for r in results if not r[2]])
+
+    def test_each_rule_can_fail(self):
+        scar = "MANDATORY IN EVERY IMAGE: small scar above left eyebrow."
+        cases = [
+            ("A market scene without a shot.", "starts_with_shot"),
+            ("Close-up. Not a good look.", "no_not_sentence"),
+            ("Close-up. A [bracket] here.", "no_brackets"),
+            ("Close-up. Same line. Same line.", "no_duplicate_sentence"),
+            ("Close-up. " + ("x " * 1000), "length_le_1800"),
+            ("Close-up. Ada looks like images 0 to 0.", "zero_refs_no_mapping"),
+            ("Close-up. Ada looks like images 0 to 3.", "mapping_indices_valid"),
+            ("Close-up. Young Nigerian woman, deep brown skin.", "ada_has_scar"),
+        ]
+        for prompt, expected_rule in cases:
+            with self.subTest(rule=expected_rule):
+                refs = 0 if expected_rule == "zero_refs_no_mapping" else 1
+                results, ok = gp.lint_prompts([self._entry(prompt, refs=refs)])
+                failed = {r for r in results if not r[2]}
+                self.assertFalse(ok, f"expected {expected_rule} to fail: {prompt[:30]}")
+                self.assertTrue(any(rule == expected_rule for _, rule, _, _ in failed),
+                                f"{expected_rule} not in {failed}")
+
+    def test_lint_flag_exit_codes(self):
+        good = self._entry("Close-up. A clean scene.")
+        with mock.patch.object(gp, "generate_prompts", return_value=([good], [])):
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(gp.main(["--episode", "1", "--lint"]), 0)
+        bad = self._entry("A scene with no shot type.")
+        with mock.patch.object(gp, "generate_prompts", return_value=([bad], [])):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(gp.main(["--episode", "1", "--lint"]), 1)
+        self.assertIn("FAIL", buf.getvalue())
 
 
 if __name__ == "__main__":
